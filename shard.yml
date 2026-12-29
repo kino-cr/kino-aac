@@ -8,8 +8,8 @@ authors:
 
 development_dependencies:
   kino-h264:
-    github: garnet-engine/kino-h264
+    github: kino-cr/kino-h264
     branch: main
   kino-mp4:
-    github: garnet-engine/kino-mp4
+    github: kino-cr/kino-mp4
     branch: main
