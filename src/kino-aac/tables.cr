@@ -60,14 +60,7 @@ module Kino::AAC
     ]
 
     def self.swb_offsets(sample_rate : Int32) : Array(Int32)
-      case sample_rate
-      when 48_000, 44_100 then SWB_48_44
-      when 32_000         then SWB_32
-      when 24_000, 22_050 then SWB_24_22
-      when 16_000         then SWB_16
-      else
-        SWB_48_44
-      end
+      DecoderTables.swb_offsets_long(DecoderTables.sample_rate_index(sample_rate))
     end
 
     # Scale factor differential Huffman codebook: index = delta + 60 (-60..+60).

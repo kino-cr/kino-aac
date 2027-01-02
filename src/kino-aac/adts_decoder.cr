@@ -35,7 +35,6 @@ module Kino::AAC
       end
     end
 
-    getter sample_rate : Int32 = 0
     getter channels : Int32 = 0
     getter current_frame : Int64 = 0_i64
 
@@ -68,11 +67,14 @@ module Kino::AAC
       hdr = find_next_header!
       raise Error.new("Not a valid ADTS AAC stream") unless hdr
 
-      @sample_rate = hdr.sample_rate
       @channels = hdr.channels > 0 ? hdr.channels : 2
-      @frame_decoder = FrameDecoder.new(@sample_rate, @channels)
-      @pcm_buf = Slice(Float32).new(FrameDecoder::FRAME_SAMPLES * @channels, 0_f32)
+      @frame_decoder = FrameDecoder.new(hdr.sample_rate, @channels)
+      @pcm_buf = Slice(Float32).new(FrameDecoder::SBR_FRAME_SAMPLES * @channels, 0_f32)
       @pending_header = hdr
+    end
+
+    def sample_rate : Int32
+      @frame_decoder.sample_rate
     end
 
     # Seeks to zero-based PCM frame *frame* (requires a seekable `IO`).
@@ -136,10 +138,11 @@ module Kino::AAC
 
       if reader = @pending_reader
         if @pending_blocks > 0
-          @frame_decoder.decode_block(reader, @pcm_buf)
+          decoded = @frame_decoder.decode_block(reader, @pcm_buf)
+          @pcm_buf = decoded if decoded.size > @pcm_buf.size
           @pending_blocks -= 1
           @pending_reader = nil if @pending_blocks == 0
-          @pcm_frames = FrameDecoder::FRAME_SAMPLES
+          @pcm_frames = decoded.size // @channels
           @pcm_cursor = 0
           return true
         end
@@ -160,12 +163,13 @@ module Kino::AAC
       end
 
       reader = BitReader.new(payload)
-      @frame_decoder.decode_block(reader, @pcm_buf)
+      decoded = @frame_decoder.decode_block(reader, @pcm_buf)
+      @pcm_buf = decoded if decoded.size > @pcm_buf.size
       if hdr.num_blocks > 1
         @pending_reader = reader
         @pending_blocks = hdr.num_blocks - 1
       end
-      @pcm_frames = FrameDecoder::FRAME_SAMPLES
+      @pcm_frames = decoded.size // @channels
       @pcm_cursor = 0
       true
     end
@@ -322,7 +326,7 @@ module Kino::AAC
   def self.decode_adts(io : IO) : Decoded
     decoder = ADTSDecoder.new(io)
     channels = decoder.channels
-    chunk = Slice(Float32).new(FrameDecoder::FRAME_SAMPLES * channels, 0_f32)
+    chunk = Slice(Float32).new(FrameDecoder::SBR_FRAME_SAMPLES * channels, 0_f32)
     collected = Array(Float32).new(FrameDecoder::FRAME_SAMPLES * channels * 16)
 
     loop do

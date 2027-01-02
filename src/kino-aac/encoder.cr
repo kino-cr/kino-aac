@@ -243,11 +243,11 @@ module Kino::AAC
     end
 
     private def write_ics_info(max_sfb : Int32) : Nil
-      @bw.write_bit(0)               # ics_reserved_bit
-      @bw.write_bits(0_u32, 2)       # window_sequence = ONLY_LONG_SEQUENCE
-      @bw.write_bit(0)               # window_shape = sine
+      @bw.write_bit(0)         # ics_reserved_bit
+      @bw.write_bits(0_u32, 2) # window_sequence = ONLY_LONG_SEQUENCE
+      @bw.write_bit(0)         # window_shape = sine
       @bw.write_bits(max_sfb.to_u32, 6)
-      @bw.write_bit(0)               # predictor_data_present = 0
+      @bw.write_bit(0) # predictor_data_present = 0
     end
 
     private def write_ics(ch : Int32, max_sfb : Int32, *, common_window : Bool) : Nil

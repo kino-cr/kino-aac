@@ -11,7 +11,8 @@ module Kino::AAC
   # - M/S stereo, Intensity Stereo (IS), Perceptual Noise Substitution (PNS)
   # - Pulse data, Temporal Noise Shaping (TNS) all-pole synthesis, and gain control skip
   class FrameDecoder
-    FRAME_SAMPLES = 1024
+    FRAME_SAMPLES     = 1024
+    SBR_FRAME_SAMPLES = 2048
 
     # Window sequences (ISO/IEC 14496-3 Table 4.109)
     ONLY_LONG_SEQUENCE   = 0
@@ -28,6 +29,17 @@ module Kino::AAC
     ID_PCE = 5
     ID_FIL = 6
     ID_END = 7
+
+    # Fill element extension types (ISO/IEC 14496-3 Table 4.142)
+    EXT_SBR_DATA     = 0xD
+    EXT_SBR_DATA_CRC = 0xE
+
+    # MPEG-4 AAC channel order -> SMPTE standard output channel order
+    SMPTE_MAP_3 = StaticArray[1, 2, 0]
+    SMPTE_MAP_4 = StaticArray[1, 2, 0, 3]
+    SMPTE_MAP_5 = StaticArray[1, 2, 0, 3, 4]
+    SMPTE_MAP_6 = StaticArray[1, 2, 0, 5, 3, 4]
+    SMPTE_MAP_8 = StaticArray[1, 2, 0, 7, 3, 4, 5, 6]
 
     # Special Huffman codebook indices
     ZERO_HCB       =  0
@@ -104,9 +116,10 @@ module Kino::AAC
       end
     end
 
-    getter sample_rate : Int32
     getter channels : Int32
     getter sample_rate_index : Int32
+    getter core_sample_rate : Int32
+    getter? sbr_active : Bool = false
 
     @swb_long : Array(Int32)
     @swb_short : Array(Int32)
@@ -118,6 +131,12 @@ module Kino::AAC
     @chan_states : Array(ChannelState)
     @discard_state : ChannelState
 
+    @sbr_decoder : SBRDecoder? = nil
+    @sbr_pcm : Array(Slice(Float64))
+    @last_elem_id : Int32 = -1
+    @last_elem_chan_idx : Int32 = 0
+    @fil_buf : Bytes
+
     @ms_used : Array(Slice(Bool))
     @imdct_long_buf : Slice(Float64)
     @imdct_short_buf : Slice(Float64)
@@ -127,11 +146,12 @@ module Kino::AAC
     @pns_noise_buf : Slice(Float64)
     @pns_state : UInt32 = 0x1F2E3D4C_u32
 
-    def initialize(@sample_rate : Int32, @channels : Int32)
-      raise ArgumentError.new("AAC sample rate must be positive, got #{@sample_rate}") unless @sample_rate > 0
+    def initialize(sample_rate : Int32, @channels : Int32, *, sbr : Bool = false)
+      raise ArgumentError.new("AAC sample rate must be positive, got #{sample_rate}") unless sample_rate > 0
       raise ArgumentError.new("AAC channel count must be in 1..8, got #{@channels}") unless (1..8).includes?(@channels)
 
-      @sample_rate_index = DecoderTables.sample_rate_index(@sample_rate)
+      @core_sample_rate = sample_rate
+      @sample_rate_index = DecoderTables.sample_rate_index(@core_sample_rate)
       @swb_long = DecoderTables.swb_offsets_long(@sample_rate_index)
       @swb_short = DecoderTables.swb_offsets_short(@sample_rate_index)
       @tns_max_long = DecoderTables::TNS_MAX_BANDS_1024[@sample_rate_index]
@@ -141,6 +161,13 @@ module Kino::AAC
       @imdct_short = IMDCT128.new
       @chan_states = Array(ChannelState).new(@channels) { ChannelState.new }
       @discard_state = ChannelState.new
+
+      @sbr_pcm = Array(Slice(Float64)).new(@channels) { Slice(Float64).new(SBR_FRAME_SAMPLES, 0.0) }
+      @fil_buf = Bytes.new(512, 0_u8)
+      if sbr
+        @sbr_active = true
+        @sbr_decoder = SBRDecoder.new(@core_sample_rate, @channels)
+      end
 
       @ms_used = Array(Slice(Bool)).new(8) { Slice(Bool).new(64, false) }
       @imdct_long_buf = Slice(Float64).new(2048, 0.0)
@@ -155,59 +182,94 @@ module Kino::AAC
       raise Error.new("Unsupported AAC object type: #{config.object_type} (expected AAC-LC = 2)") unless config.object_type == 2
       raise Error.new("AAC 960-sample frame length is not supported") if config.frame_length_flag?
       channels = config.channels > 0 ? config.channels : 2
-      new(config.sample_rate, channels)
+      new(config.sample_rate, channels, sbr: config.sbr_present?)
     end
 
     def self.new(audio_specific_config : Bytes) : FrameDecoder
       new(AudioSpecificConfig.parse(audio_specific_config))
     end
 
+    # Returns the effective output PCM sample rate (`core_sample_rate * 2` when SBR is active).
+    def sample_rate : Int32
+      @sbr_active ? (@core_sample_rate * 2) : @core_sample_rate
+    end
+
+    # Returns the number of PCM frames produced per decoded AAC frame (2048 with SBR, 1024 otherwise).
+    def frame_samples : Int32
+      @sbr_active ? SBR_FRAME_SAMPLES : FRAME_SAMPLES
+    end
+
     # Resets filterbank overlap-add history across all channels.
     def reset : Nil
       @chan_states.each(&.reset_history)
+      @sbr_decoder.try(&.reset)
       @pns_state = 0x1F2E3D4C_u32
     end
 
-    # Decodes one raw AAC-LC `raw_data_block` into 1024 interleaved `Float32`
-    # PCM frames (`1024 * channels` samples in `[-1.0, 1.0]`).
+    # Decodes one raw AAC-LC / HE-AAC `raw_data_block` into interleaved `Float32`
+    # PCM frames (`frame_samples * channels` samples in `[-1.0, 1.0]`).
     def decode_frame(raw_aac_frame : Bytes, output : Slice(Float32)? = nil) : Slice(Float32)
       decode_block(BitReader.new(raw_aac_frame), output)
     end
 
-    # Decodes one `raw_data_block` from an existing `BitReader` into 1024
-    # interleaved `Float32` PCM frames.
+    # Decodes one `raw_data_block` from an existing `BitReader` into interleaved
+    # `Float32` PCM frames.
     def decode_block(reader : BitReader, output : Slice(Float32)? = nil) : Slice(Float32)
-      needed = FRAME_SAMPLES * @channels
-      dest = output || Slice(Float32).new(needed, 0_f32)
-      if dest.size < needed
-        raise ArgumentError.new("Output buffer too small: need #{needed} Float32 samples, got #{dest.size}")
+      @chan_states.each(&.pcm.fill(0.0))
+      @last_elem_id = -1
+      @last_elem_chan_idx = 0
+      decode_raw_data_block(reader)
+
+      if @sbr_active
+        if sbr = @sbr_decoder
+          @channels.times do |ch|
+            sbr.process_channel(ch, @chan_states[ch].pcm, @sbr_pcm[ch])
+          end
+        end
       end
 
-      @chan_states.each(&.pcm.fill(0.0))
-      decode_raw_data_block(reader)
-      interleave_output(dest)
+      samples_per_ch = frame_samples
+      needed = samples_per_ch * @channels
+      dest = (output && output.size >= needed) ? output : Slice(Float32).new(needed, 0_f32)
+
+      interleave_output(dest, samples_per_ch)
       dest[0, needed]
     end
 
-    private def interleave_output(dest : Slice(Float32)) : Nil
+    private def channel_pcm(chan_idx : Int32) : Pointer(Float64)
+      @sbr_active ? @sbr_pcm[chan_idx].to_unsafe : @chan_states[chan_idx].pcm.to_unsafe
+    end
+
+    private def smpte_source_channel(out_ch : Int32) : Int32
+      case @channels
+      when 3 then SMPTE_MAP_3[out_ch]
+      when 4 then SMPTE_MAP_4[out_ch]
+      when 5 then SMPTE_MAP_5[out_ch]
+      when 6 then SMPTE_MAP_6[out_ch]
+      when 8 then SMPTE_MAP_8[out_ch]
+      else        out_ch
+      end
+    end
+
+    private def interleave_output(dest : Slice(Float32), samples_per_ch : Int32) : Nil
       dst = dest.to_unsafe
       if @channels == 1
-        src = @chan_states[0].pcm.to_unsafe
-        FRAME_SAMPLES.times do |idx|
+        src = channel_pcm(0)
+        samples_per_ch.times do |idx|
           dst[idx] = src[idx].to_f32.clamp(-1.0_f32, 1.0_f32)
         end
       elsif @channels == 2
-        src_l = @chan_states[0].pcm.to_unsafe
-        src_r = @chan_states[1].pcm.to_unsafe
-        FRAME_SAMPLES.times do |idx|
+        src_l = channel_pcm(0)
+        src_r = channel_pcm(1)
+        samples_per_ch.times do |idx|
           dst[idx * 2] = src_l[idx].to_f32.clamp(-1.0_f32, 1.0_f32)
           dst[idx * 2 + 1] = src_r[idx].to_f32.clamp(-1.0_f32, 1.0_f32)
         end
       else
-        @channels.times do |chan_idx|
-          src = @chan_states[chan_idx].pcm.to_unsafe
-          FRAME_SAMPLES.times do |idx|
-            dst[idx * @channels + chan_idx] = src[idx].to_f32.clamp(-1.0_f32, 1.0_f32)
+        @channels.times do |out_ch|
+          src = channel_pcm(smpte_source_channel(out_ch))
+          samples_per_ch.times do |idx|
+            dst[idx * @channels + out_ch] = src[idx].to_f32.clamp(-1.0_f32, 1.0_f32)
           end
         end
       end
@@ -227,9 +289,13 @@ module Kino::AAC
       case elem_id
       when ID_SCE, ID_LFE
         decode_single_channel_element(reader, chan_cursor)
+        @last_elem_id = elem_id
+        @last_elem_chan_idx = chan_cursor
         chan_cursor + 1
       when ID_CPE
         decode_channel_pair_element(reader, chan_cursor)
+        @last_elem_id = ID_CPE
+        @last_elem_chan_idx = chan_cursor
         chan_cursor + 2
       when ID_DSE
         skip_dse(reader)
@@ -238,7 +304,7 @@ module Kino::AAC
         skip_pce(reader)
         chan_cursor
       when ID_FIL
-        skip_fil(reader)
+        parse_fil(reader)
         chan_cursor
       when ID_CCE
         raise Error.new("AAC Coupling Channel Element (ID_CCE) is not supported")
@@ -1062,10 +1128,49 @@ module Kino::AAC
       reader.skip_bits(comment_len * 8)
     end
 
-    private def skip_fil(reader : BitReader) : Nil
+    private def parse_fil(reader : BitReader) : Nil
       count = reader.read_bits(4).to_i
       count += reader.read_bits(8).to_i - 1 if count == 15
-      reader.skip_bits(count * 8) if count > 0
+      return if count <= 0
+
+      total_bits = count * 8
+      return if reader.bits_remaining < 4
+
+      ext_type = reader.read_bits(4).to_i
+      rem_bits = total_bits - 4
+
+      if (ext_type == EXT_SBR_DATA || ext_type == EXT_SBR_DATA_CRC) &&
+         (@last_elem_id == ID_SCE || @last_elem_id == ID_CPE)
+        # Copy the remaining `rem_bits` into a dedicated byte buffer for SBR parsing
+        # so the main BitReader advances by the exact fill element length.
+        byte_len = (rem_bits + 7) >> 3
+        @fil_buf = Bytes.new(byte_len, 0_u8) if byte_len > @fil_buf.size
+        full_bytes = rem_bits >> 3
+        tail_bits = rem_bits & 7
+        dst = @fil_buf.to_unsafe
+        full_bytes.times do |i|
+          dst[i] = reader.read_bits(8).to_u8
+        end
+        if tail_bits > 0
+          dst[full_bytes] = (reader.read_bits(tail_bits) << (8 - tail_bits)).to_u8
+        end
+
+        sbr = @sbr_decoder
+        unless sbr
+          sbr = SBRDecoder.new(@core_sample_rate, @channels)
+          @sbr_decoder = sbr
+          @sbr_active = true
+        end
+        sbr_reader = BitReader.new(@fil_buf[0, byte_len])
+        sbr.parse_extension_data(
+          sbr_reader,
+          @last_elem_id,
+          @last_elem_chan_idx,
+          crc_flag: ext_type == EXT_SBR_DATA_CRC,
+        )
+      else
+        reader.skip_bits(rem_bits) if rem_bits > 0
+      end
     end
   end
 end

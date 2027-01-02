@@ -194,6 +194,34 @@ describe Kino::AAC::AudioSpecificConfig do
     asc.channels.should eq(2)
   end
 
+  it "parses explicit SBR (AOT 5 / 29) and backward-compatible 0x2B7 SBR AudioSpecificConfig" do
+    # Backward-compatible HE-AAC (22050 Hz core -> 44100 Hz SBR, stereo)
+    bc_sbr = Kino::AAC::AudioSpecificConfig.parse(Bytes[0x13, 0x90, 0x56, 0xE5, 0xA0])
+    bc_sbr.object_type.should eq(2)
+    bc_sbr.core_sample_rate.should eq(22_050)
+    bc_sbr.extension_sample_rate.should eq(44_100)
+    bc_sbr.output_sample_rate.should eq(44_100)
+    bc_sbr.channels.should eq(2)
+    bc_sbr.sbr_present?.should be_true
+
+    # Explicit hierarchical SBR (AOT=5, core=24000 (idx 6), ch=2, ext=48000 (idx 3), underlying AOT=2)
+    writer = Kino::AAC::BitWriter.new(8)
+    writer.write_bits(5_u32, 5) # SBR
+    writer.write_bits(6_u32, 4) # 24000 Hz core
+    writer.write_bits(2_u32, 4) # stereo
+    writer.write_bits(3_u32, 4) # 48000 Hz extension
+    writer.write_bits(2_u32, 5) # underlying AAC-LC
+    writer.write_bits(0_u32, 3) # GASpecificConfig flags
+
+    exp_sbr = Kino::AAC::AudioSpecificConfig.parse(writer.to_bytes)
+    exp_sbr.object_type.should eq(2)
+    exp_sbr.core_sample_rate.should eq(24_000)
+    exp_sbr.extension_sample_rate.should eq(48_000)
+    exp_sbr.output_sample_rate.should eq(48_000)
+    exp_sbr.channels.should eq(2)
+    exp_sbr.sbr_present?.should be_true
+  end
+
   it "raises Kino::AAC::Error on truncated AudioSpecificConfig" do
     expect_raises(Kino::AAC::Error) do
       Kino::AAC::AudioSpecificConfig.parse(Bytes[0x11])
@@ -254,6 +282,134 @@ describe Kino::AAC::FrameDecoder do
     corr_r = pearson_correlation(out_slice, input, 2, 1, 2048, frames - 2048, lag: 1024)
     corr_l.should be > 0.99
     corr_r.should be > 0.99
+  end
+
+  it "round-trips stereo 96 kHz 440 Hz sine wave with exact ISO SWB table and >0.9 tone purity" do
+    Kino::AAC::Tables.swb_offsets(96_000).size.should eq(42)
+    Kino::AAC::Tables.swb_offsets(64_000).size.should eq(48)
+    Kino::AAC::Tables.swb_offsets(8_000).size.should eq(41)
+
+    rate = 96_000
+    frames = 49_152
+    input = Slice(Float32).new(frames * 2) do |idx|
+      sample_idx = idx // 2
+      (Math.sin(2.0 * Math::PI * 440.0 * sample_idx / rate) * 0.45).to_f32
+    end
+
+    encoder = Kino::AAC::Encoder.new(sample_rate: rate, channels: 2, bitrate: 256_000)
+    packets = encoder.encode_interleaved(input)
+    packets.concat(encoder.flush)
+
+    decoder = Kino::AAC::FrameDecoder.new(encoder.audio_specific_config)
+    decoder.sample_rate.should eq(96_000)
+    decoder.channels.should eq(2)
+
+    decoded = Array(Float32).new(packets.size * 2048)
+    packets.each { |pkt| decoded.concat(decoder.decode_frame(pkt)) }
+
+    # Measure 440 Hz tone purity on channel 0 in steady-state middle
+    start_f = 12_000
+    len_f = 24_000
+    sum2 = 0.0
+    re = 0.0
+    im = 0.0
+    len_f.times do |k|
+      v = decoded[(start_f + k) * 2].to_f64
+      sum2 += v * v
+      angle = 2.0 * Math::PI * 440.0 * k / rate
+      re += v * Math.cos(angle)
+      im += v * Math.sin(angle)
+    end
+    rms = Math.sqrt(sum2 / len_f)
+    amp = 2.0 * Math.sqrt(re * re + im * im) / len_f
+    purity = (amp / Math.sqrt(2.0)) / rms
+    purity.should be > 0.9
+  end
+
+  it "decodes HE-AAC SBR at 2x sample rate preserving both low-band (440 Hz) and high-band (12 kHz) energy" do
+    ffmpeg = find_ffmpeg
+    # Check if aac_at (AudioToolbox HE-AAC) is available on this host
+    enc_list = IO::Memory.new
+    Process.run(ffmpeg, args: ["-v", "error", "-encoders"], output: enc_list, error: Process::Redirect::Close)
+    next unless enc_list.to_s.includes?("aac_at")
+
+    rate = 44_100
+    frames = rate * 2
+    input = Slice(Float32).new(frames * 2) do |idx|
+      n = idx // 2
+      t = n.to_f64 / rate
+      (0.35 * Math.sin(2.0 * Math::PI * 440.0 * t) + 0.25 * Math.sin(2.0 * Math::PI * 12_000.0 * t)).to_f32
+    end
+
+    in_file = File.tempfile("kino-he-in", ".f32")
+    adts_file = File.tempfile("kino-he-out", ".aac")
+    ref_file = File.tempfile("kino-he-ref", ".f32")
+    begin
+      in_file.write(Bytes.new(input.to_unsafe.as(UInt8*), input.size * 4))
+      in_file.close
+      adts_file.close
+      ref_file.close
+
+      enc_st = Process.run(
+        ffmpeg,
+        args: ["-y", "-v", "error", "-f", "f32le", "-ar", rate.to_s, "-ac", "2", "-i", in_file.path,
+               "-c:a", "aac_at", "-profile:a", "4", "-b:a", "64k", "-f", "adts", adts_file.path],
+        output: Process::Redirect::Close,
+        error: Process::Redirect::Close,
+      )
+      enc_st.success?.should be_true
+
+      Process.run(
+        ffmpeg,
+        args: ["-y", "-v", "error", "-i", adts_file.path, "-f", "f32le", ref_file.path],
+        output: Process::Redirect::Close,
+        error: Process::Redirect::Close,
+      )
+
+      # Implicit SBR via ADTSDecoder (core ADTS header says 22050 Hz, EXT_SBR_DATA upsamples to 44100 Hz)
+      decoded = File.open(adts_file.path) { |io| Kino::AAC.decode_adts(io) }
+      decoded.sample_rate.should eq(44_100)
+      decoded.channels.should eq(2)
+
+      ref_raw = File.read(ref_file.path).to_slice
+      ref_pcm = Slice(Float32).new(ref_raw.size // 4, 0_f32)
+      ref_pcm.to_unsafe.as(UInt8*).copy_from(ref_raw.to_unsafe, ref_pcm.size * 4)
+
+      # Compute band RMS around 440 Hz (low band) and 12 kHz (high band)
+      band_rms = ->(samples : Slice(Float32), f_lo : Float64, f_hi : Float64) do
+        total_f = samples.size // 2
+        start_f = total_f // 3
+        n = Math.min(4096, total_f - start_f)
+        k_lo = (f_lo * n / rate).floor.to_i
+        k_hi = (f_hi * n / rate).ceil.to_i
+        energy = 0.0
+        (k_lo..k_hi).each do |k|
+          re = 0.0
+          im = 0.0
+          n.times do |i|
+            v = samples[(start_f + i) * 2].to_f64
+            angle = 2.0 * Math::PI * k * i / n
+            re += v * Math.cos(angle)
+            im += v * Math.sin(angle)
+          end
+          energy += (re * re + im * im) / (n * n)
+        end
+        Math.sqrt(energy * 2.0)
+      end
+
+      lf_ours = band_rms.call(decoded.samples, 350.0, 550.0)
+      hf_ours = band_rms.call(decoded.samples, 11_000.0, 13_000.0)
+      lf_ref = band_rms.call(ref_pcm, 350.0, 550.0)
+      hf_ref = band_rms.call(ref_pcm, 11_000.0, 13_000.0)
+
+      lf_ours.should be_close(lf_ref, lf_ref * 0.15)
+      hf_ours.should be > 0.08
+      hf_ours.should be_close(hf_ref, hf_ref * 0.25)
+    ensure
+      in_file.delete
+      adts_file.delete
+      ref_file.delete
+    end
   end
 end
 
@@ -416,5 +572,98 @@ describe Kino::AAC::ADTSDecoder do
     corr_r, _lag_r = best_aligned_correlation(decoded.samples, ref_pcm, 2, 1, 2048, compare_end)
     corr_l.should be > 0.95
     corr_r.should be > 0.95
+  end
+
+  it "decodes 5.1 multichannel ADTS AAC in standard SMPTE channel order matching ffmpeg on all 6 channels" do
+    rate = 48_000
+    frames = rate # 1 second
+    # Distinct tone per SMPTE channel: L, R, C, LFE, Ls, Rs
+    freqs = [440.0, 554.37, 659.25, 80.0, 880.0, 1046.5]
+    input = Slice(Float32).new(frames * 6) do |idx|
+      f = idx // 6
+      c = idx % 6
+      (0.35 * Math.sin(2.0 * Math::PI * freqs[c] * f / rate)).to_f32
+    end
+
+    adts_bytes, ref_pcm = encode_with_ffmpeg_adts(input, rate, 6, bitrate: "384k")
+    decoded = Kino::AAC.decode_adts(IO::Memory.new(adts_bytes))
+    decoded.sample_rate.should eq(rate)
+    decoded.channels.should eq(6)
+
+    ref_frames = ref_pcm.size // 6
+    compare_end = Math.min(decoded.frames, ref_frames) - 2048
+    6.times do |ch|
+      corr, _lag = best_aligned_correlation(decoded.samples, ref_pcm, 6, ch, 2048, compare_end)
+      corr.should be > 0.95
+    end
+  end
+end
+
+describe Kino::AAC::LATMDecoder do
+  it "decodes LOAS/LATM AAC stream with >0.9 tone purity and supports seeking" do
+    ffmpeg = find_ffmpeg
+    rate = 48_000
+    frames = rate # 1 second
+    input = Slice(Float32).new(frames * 2) do |idx|
+      n = idx // 2
+      freq = idx.even? ? 440.0 : 660.0
+      (0.4 * Math.sin(2.0 * Math::PI * freq * n / rate)).to_f32
+    end
+
+    in_file = File.tempfile("kino-latm-in", ".f32")
+    latm_file = File.tempfile("kino-latm-out", ".latm")
+    begin
+      in_file.write(Bytes.new(input.to_unsafe.as(UInt8*), input.size * 4))
+      in_file.close
+      latm_file.close
+
+      st = Process.run(
+        ffmpeg,
+        args: ["-y", "-v", "error", "-f", "f32le", "-ar", rate.to_s, "-ac", "2", "-i", in_file.path,
+               "-c:a", "aac", "-b:a", "128k", "-f", "latm", latm_file.path],
+        output: Process::Redirect::Close,
+        error: Process::Redirect::Close,
+      )
+      st.success?.should be_true
+
+      latm_bytes = File.read(latm_file.path).to_slice
+      decoded = Kino::AAC.decode_latm(IO::Memory.new(latm_bytes))
+      decoded.sample_rate.should eq(rate)
+      decoded.channels.should eq(2)
+      decoded.frames.should be >= frames
+
+      # Verify 440 Hz tone purity on channel 0
+      start_f = 12_000
+      len_f = 16_384
+      sum2 = 0.0
+      re = 0.0
+      im = 0.0
+      len_f.times do |k|
+        v = decoded.samples[(start_f + k) * 2].to_f64
+        sum2 += v * v
+        angle = 2.0 * Math::PI * 440.0 * k / rate
+        re += v * Math.cos(angle)
+        im += v * Math.sin(angle)
+      end
+      rms = Math.sqrt(sum2 / len_f)
+      amp = 2.0 * Math.sqrt(re * re + im * im) / len_f
+      purity = (amp / Math.sqrt(2.0)) / rms
+      purity.should be > 0.9
+
+      # Verify seek matches linear decode
+      decoder = Kino::AAC::LATMDecoder.new(IO::Memory.new(latm_bytes))
+      target = 5000_i64
+      decoder.seek(target)
+      decoder.current_frame.should eq(target)
+      buf = Slice(Float32).new(1024 * 2, 0_f32)
+      got = decoder.read(buf)
+      got.should eq(1024)
+      (1024 * 2).times do |idx|
+        buf[idx].should be_close(decoded.samples[target.to_i32 * 2 + idx], 1.0e-5_f32)
+      end
+    ensure
+      in_file.delete
+      latm_file.delete
+    end
   end
 end
