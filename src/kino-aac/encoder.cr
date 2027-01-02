@@ -9,6 +9,11 @@ module Kino::AAC
     FRAME_SAMPLES = 1024
     MAX_QUANT     = 8191
 
+    ID_SCE = 0_u32
+    ID_CPE = 1_u32
+    ID_LFE = 3_u32
+    ID_END = 7_u32
+
     getter sample_rate : Int32
     getter channels : Int32
     getter bitrate : Int32
@@ -27,24 +32,26 @@ module Kino::AAC
     @quant : Array(Slice(Int32))
     @band_sf : Array(Slice(Int32))
     @band_cb : Array(Slice(Int32))
+    @ch_max_sfb : Slice(Int32)
 
     # Interleaved PCM accumulation buffer for arbitrary chunk sizes
     @pending : Array(Float32)
 
     def initialize(@sample_rate : Int32 = 48_000, @channels : Int32 = 2, @bitrate : Int32 = 192_000)
-      raise ArgumentError.new("AAC supports 1 or 2 channels, got #{@channels}") unless @channels == 1 || @channels == 2
+      Tables.channel_config(@channels)
       raise ArgumentError.new("AAC bitrate must be positive") unless @bitrate > 0
       @audio_specific_config = Tables.audio_specific_config(@sample_rate, @channels)
       @swb = Tables.swb_offsets(@sample_rate)
       @num_sfb = @swb.size - 1
       @mdct = MDCT1024.new
-      @bw = BitWriter.new(1024)
+      @bw = BitWriter.new(1024 * @channels)
 
       @pcm_buf = Array(Slice(Float32)).new(@channels) { Slice(Float32).new(FRAME_SAMPLES * 2, 0_f32) }
       @spec = Array(Slice(Float64)).new(@channels) { Slice(Float64).new(FRAME_SAMPLES, 0.0) }
       @quant = Array(Slice(Int32)).new(@channels) { Slice(Int32).new(FRAME_SAMPLES, 0) }
       @band_sf = Array(Slice(Int32)).new(@channels) { Slice(Int32).new(@num_sfb, 0) }
       @band_cb = Array(Slice(Int32)).new(@channels) { Slice(Int32).new(@num_sfb, 0) }
+      @ch_max_sfb = Slice(Int32).new(@channels, 0)
       @pending = Array(Float32).new(FRAME_SAMPLES * @channels * 2)
     end
 
@@ -115,12 +122,10 @@ module Kino::AAC
       sf_bias = 0
       bytes = Bytes.empty
       6.times do
-        max_sfb = 0
         @channels.times do |ch|
-          ch_max = quantize_channel(ch, sf_bias)
-          max_sfb = ch_max if ch_max > max_sfb
+          @ch_max_sfb[ch] = quantize_channel(ch, sf_bias)
         end
-        bytes = write_raw_data_block(max_sfb)
+        bytes = write_raw_data_block
         break if @bw.bit_size <= max_bits
         sf_bias += 4
       end
@@ -223,23 +228,69 @@ module Kino::AAC
       end
     end
 
-    private def write_raw_data_block(max_sfb : Int32) : Bytes
+    private def write_raw_data_block : Bytes
       @bw.clear
-      if @channels == 2
-        @bw.write_bits(1_u32, 3) # ID_CPE
-        @bw.write_bits(0_u32, 4) # element_instance_tag
-        @bw.write_bit(1)         # common_window = 1
-        write_ics_info(max_sfb)
-        @bw.write_bits(0_u32, 2) # ms_mask_present = 0
-        write_ics(0, max_sfb, common_window: true)
-        write_ics(1, max_sfb, common_window: true)
+      case @channels
+      when 1
+        write_sce(0_u32, 0)
+      when 2
+        write_cpe(0_u32, 0, 1)
+      when 3
+        # SMPTE [L, R, C] -> SCE(C), CPE(L, R)
+        write_sce(0_u32, 2)
+        write_cpe(0_u32, 0, 1)
+      when 4
+        # SMPTE [L, R, C, Cs] -> SCE(C), CPE(L, R), SCE(Cs)
+        write_sce(0_u32, 2)
+        write_cpe(0_u32, 0, 1)
+        write_sce(1_u32, 3)
+      when 5
+        # SMPTE [L, R, C, Ls, Rs] -> SCE(C), CPE(L, R), CPE(Ls, Rs)
+        write_sce(0_u32, 2)
+        write_cpe(0_u32, 0, 1)
+        write_cpe(1_u32, 3, 4)
+      when 6
+        # SMPTE 5.1 [L, R, C, LFE, Ls, Rs] -> SCE(C), CPE(L, R), CPE(Ls, Rs), LFE(LFE)
+        write_sce(0_u32, 2)
+        write_cpe(0_u32, 0, 1)
+        write_cpe(1_u32, 4, 5)
+        write_lfe(0_u32, 3)
+      when 8
+        # SMPTE 7.1 [L, R, C, LFE, BL(Lrs), BR(Rrs), SL(Ls), SR(Rs)] ->
+        # SCE(C), CPE(L, R), CPE(Ls, Rs), CPE(Lrs, Rrs), LFE(LFE)
+        write_sce(0_u32, 2)
+        write_cpe(0_u32, 0, 1)
+        write_cpe(1_u32, 6, 7)
+        write_cpe(2_u32, 4, 5)
+        write_lfe(0_u32, 3)
       else
-        @bw.write_bits(0_u32, 3) # ID_SCE
-        @bw.write_bits(0_u32, 4) # element_instance_tag
-        write_ics(0, max_sfb, common_window: false)
+        raise Error.new("Unsupported AAC channel count: #{@channels}")
       end
-      @bw.write_bits(7_u32, 3) # ID_END
+      @bw.write_bits(ID_END, 3)
       @bw.to_bytes
+    end
+
+    private def write_sce(tag : UInt32, ch : Int32) : Nil
+      @bw.write_bits(ID_SCE, 3)
+      @bw.write_bits(tag, 4)
+      write_ics(ch, @ch_max_sfb[ch], common_window: false)
+    end
+
+    private def write_lfe(tag : UInt32, ch : Int32) : Nil
+      @bw.write_bits(ID_LFE, 3)
+      @bw.write_bits(tag, 4)
+      write_ics(ch, @ch_max_sfb[ch], common_window: false)
+    end
+
+    private def write_cpe(tag : UInt32, ch_l : Int32, ch_r : Int32) : Nil
+      max_sfb = Math.max(@ch_max_sfb[ch_l], @ch_max_sfb[ch_r])
+      @bw.write_bits(ID_CPE, 3)
+      @bw.write_bits(tag, 4)
+      @bw.write_bit(1) # common_window = 1
+      write_ics_info(max_sfb)
+      @bw.write_bits(0_u32, 2) # ms_mask_present = 0
+      write_ics(ch_l, max_sfb, common_window: true)
+      write_ics(ch_r, max_sfb, common_window: true)
     end
 
     private def write_ics_info(max_sfb : Int32) : Nil

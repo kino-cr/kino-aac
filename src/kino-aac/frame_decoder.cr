@@ -34,12 +34,12 @@ module Kino::AAC
     EXT_SBR_DATA     = 0xD
     EXT_SBR_DATA_CRC = 0xE
 
-    # MPEG-4 AAC channel order -> SMPTE standard output channel order
+    # MPEG-4 AAC channel order -> SMPTE/WAV standard output channel order
     SMPTE_MAP_3 = StaticArray[1, 2, 0]
     SMPTE_MAP_4 = StaticArray[1, 2, 0, 3]
     SMPTE_MAP_5 = StaticArray[1, 2, 0, 3, 4]
     SMPTE_MAP_6 = StaticArray[1, 2, 0, 5, 3, 4]
-    SMPTE_MAP_8 = StaticArray[1, 2, 0, 7, 3, 4, 5, 6]
+    SMPTE_MAP_8 = StaticArray[1, 2, 0, 7, 5, 6, 3, 4]
 
     # Special Huffman codebook indices
     ZERO_HCB       =  0

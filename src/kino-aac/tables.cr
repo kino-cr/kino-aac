@@ -17,12 +17,22 @@ module Kino::AAC
       raise ArgumentError.new("Unsupported AAC sample rate: #{rate} Hz")
     end
 
+    # Maps PCM channel count (1..6 or 8) to ISO 14496-3 `channelConfiguration` (1..7).
+    def self.channel_config(channels : Int32) : Int32
+      case channels
+      when 1..6 then channels
+      when 8    then 7
+      else
+        raise ArgumentError.new("AAC supports 1..6 or 8 channels, got #{channels}")
+      end
+    end
+
     # Builds the 2-byte ISO 14496-3 AudioSpecificConfig for AAC-LC (objectType = 2).
     def self.audio_specific_config(sample_rate : Int32, channels : Int32) : Bytes
-      raise ArgumentError.new("AAC supports 1 or 2 channels, got #{channels}") unless channels == 1 || channels == 2
+      ch_cfg = channel_config(channels)
       sr_idx = sample_rate_index(sample_rate)
-      # 5 bits objectType (2) | 4 bits sr_idx | 4 bits channels | 3 bits flags (000)
-      word = (2_u16 << 11) | (sr_idx.to_u16 << 7) | (channels.to_u16 << 3)
+      # 5 bits objectType (2) | 4 bits sr_idx | 4 bits ch_cfg | 3 bits flags (000)
+      word = (2_u16 << 11) | (sr_idx.to_u16 << 7) | (ch_cfg.to_u16 << 3)
       Bytes[(word >> 8).to_u8, (word & 0xFF_u16).to_u8]
     end
 
