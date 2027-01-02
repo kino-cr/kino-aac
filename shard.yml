@@ -8,8 +8,8 @@ authors:
 
 development_dependencies:
   kino-h264:
-    github: kino-cr/kino-h264
+    github: kino-player/kino-h264
     branch: main
   kino-mp4:
-    github: kino-cr/kino-mp4
+    github: kino-player/kino-mp4
     branch: main
